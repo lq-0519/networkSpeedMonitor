@@ -201,28 +201,36 @@ final class TrafficParser {
                 interfaceTotals.removeAll(keepingCapacity: true); directApplications.removeAll(keepingCapacity: true)
                 rows.removeAll(keepingCapacity: true)
                 delivered = false
-            } else if let columns, !delivered,
-                      fields.count > max(columns.input, columns.output),
-                      let label = fields.first, !label.isEmpty,
-                      let received = UInt64(fields[columns.input]),
-                      let sent = UInt64(fields[columns.output]) {
-                let bytes = ByteCount(received: received, sent: sent)
-                if let index = interfaceColumn, fields.indices.contains(index) {
-                    // CSV 连接行没有缩进；按协议前缀识别，不能以空接口把未绑定连接误认成进程。
+            } else if let columns, !delivered, let label = fields.first, !label.isEmpty {
+                let interface = interfaceColumn.flatMap { fields.indices.contains($0) ? fields[$0] : nil }
+                if interfaceColumn != nil, interface == nil || interface == "" {
+                    // 连接也可能没有绑定接口，先按协议前缀区分它们和进程标题。
                     let connection = ["tcp4 ", "tcp6 ", "udp4 ", "udp6 ", "quic ", "quic4 ", "quic6 "].contains { label.hasPrefix($0) }
-                    if !connection, fields[index].isEmpty,
-                       let dot = label.lastIndex(of: "."), Int32(label[label.index(after: dot)...]) != nil {
-                        currentProcess = label; rows[label] = ByteCount()
-                    } else if let process = currentProcess {
-                        let interface = fields[index]
-                        if !interface.isEmpty { interfaceTotals[interface, default: ByteCount()].add(bytes) }
-                        // 系统的进程汇总可能夹带回环连接；逐连接合计排除 lo0，避免把本机 IPC 当网络。
-                        if interface != "lo0" { rows[process, default: ByteCount()].add(bytes) }
-                        if NetworkMonitor.directInterfaceNames.contains(interface) {
-                            directApplications[process, default: ByteCount()].add(bytes)
+                    if !connection {
+                        // 进程汇总可能有负增量，仍须切换归属。无法识别的标题也要结束上一进程的分组。
+                        currentProcess = nil
+                        if interface == "", let dot = label.lastIndex(of: "."),
+                           Int32(label[label.index(after: dot)...]) != nil {
+                            currentProcess = label
+                            rows[label] = ByteCount()
                         }
+                        continue
                     }
-                } else { rows[label] = bytes }
+                }
+                guard fields.count > max(columns.input, columns.output),
+                      let received = UInt64(fields[columns.input]),
+                      let sent = UInt64(fields[columns.output]) else { continue }
+                let bytes = ByteCount(received: received, sent: sent)
+                if let interface {
+                    // 连接接口明确时，即使进程归属未知，也可计入接口总量。
+                    if !interface.isEmpty { interfaceTotals[interface, default: ByteCount()].add(bytes) }
+                    guard let process = currentProcess else { continue }
+                    // 系统的进程汇总可能夹带回环连接；逐连接合计排除 lo0，避免把本机 IPC 当网络。
+                    if interface != "lo0" { rows[process, default: ByteCount()].add(bytes) }
+                    if NetworkMonitor.directInterfaceNames.contains(interface) {
+                        directApplications[process, default: ByteCount()].add(bytes)
+                    }
+                } else if interfaceColumn == nil { rows[label] = bytes }
             }
         }
         // 有界缓存：损坏输出不能让常驻程序无限增长内存。

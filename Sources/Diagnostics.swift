@@ -193,6 +193,30 @@ enum Diagnostics {
               "连接路径可以读取根路由之外的大量直连发送")
         check(!connectionFrame.rows.keys.contains(where: { $0.contains("endpoint") || $0.contains("peer") }),
               "连接地址不进入采样模型")
+        // 复现 CrossOver 的负数进程汇总，验证后续有效连接归到自己的进程。
+        let rankingParser = TrafficParser()
+        let rankingHeader = ",interface,bytes_in,bytes_out,\n"
+        let rankingFrameCSV = rankingHeader + """
+        Weibo.10546,,0,0,
+        tcp4 weibo,en0,0,0,
+        wineserver.34378,,-21971530,-11392,
+        tcp4 wine,en0,14633634,6500,
+        tcp4 expired,en0,-10,4,
+        steam.exe.36168,,0,-1,
+        udp4 steam,awdl0,40,5,
+        unknown process,,0,0,
+        tcp4 unowned,en0,100,20,
+        """ + "\n"
+        _ = rankingParser.consume(Data(rankingHeader.utf8), at: 100)
+        _ = rankingParser.consume(Data(rankingFrameCSV.utf8), at: 102)
+        let rankingFrame = rankingParser.finish()
+        check(rankingFrame?.rows == ["Weibo.10546": ByteCount(),
+                                    "wineserver.34378": ByteCount(received: 14_633_634, sent: 6500),
+                                    "steam.exe.36168": ByteCount(received: 40, sent: 5)],
+              "进程汇总为负仍切换归属，无效连接或未知进程的连接不计入应用排行")
+        check(rankingFrame?.interfaceTotals?["en0"] == ByteCount(received: 14_633_734, sent: 6520)
+              && rankingFrame?.directApplications["steam.exe.36168"] == ByteCount(received: 40, sent: 5),
+              "接口总量保留归属未知的有效连接，直连流量归到对应的进程")
         // 实测隔空投送使用 quic6；包含尚未绑定接口的 QUIC 行，不能误认成另一个进程。
         let quic = TrafficParser()
         let quicCSV = ",interface,bytes_in,bytes_out,\nsharingd.1355,,324887,459301853,\nquic6 pending.123,,0,0,\nquic6 peerA,awdl0,198757,229682671,\nquic6 peerB,awdl0,122516,229613875,\nquic4 peerC,awdl0,3614,5307,\n"
