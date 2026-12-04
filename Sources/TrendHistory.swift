@@ -2,16 +2,18 @@ import Foundation
 import OSLog
 import SQLite3
 
-/// 所有自行采集的资源曲线共用的四个时间窗口；不改变底层采样频率，首次展示默认十分钟。
-enum TrendRange: Int, CaseIterable {
+/// 自行采集的资源曲线可用的时间窗口；不改变底层采样频率，首次展示默认十分钟。
+enum TrendRange: Int {
     /// 保留最近一分钟的真实采样细节。
     case minute = 60
     /// 查看短时负载和传输变化。
     case tenMinutes = 600
     /// 查看过去一小时。
     case hour = 3600
-    /// 查看本应用保留的最近二十四小时。
+    /// 查看最近二十四小时的趋势。
     case day = 86400
+    /// 查看连续七天的磁盘历史，跨月和夏令时均按实际秒数计算。
+    case week = 604800
 
     /// 所有自行采集的资源趋势首次展示及关闭一级弹窗后统一使用十分钟。
     /// 控制器和图表共用此默认值，分段按钮按实际范围定位，不依赖选项排列顺序。
@@ -24,6 +26,7 @@ enum TrendRange: Int, CaseIterable {
         case .tenMinutes: return "10分钟"
         case .hour: return "1小时"
         case .day: return "24小时"
+        case .week: return "7天"
         }
     }
 }
@@ -42,6 +45,9 @@ enum TrendMetric: Int, CaseIterable {
     case diskUsed, diskRead, diskWrite
     /// 按 SMC 稳定编号保存的十个风扇转速列，单位为 RPM。
     case fan0, fan1, fan2, fan3, fan4, fan5, fan6, fan7, fan8, fan9
+
+    /// 周视图读取的三个物理磁盘指标，与其他资源共用原始采样表。
+    static let diskMetrics: [TrendMetric] = [.diskRead, .diskWrite, .diskUsed]
 
     /// 固定列名只由枚举生成，外部字符串不能进入 SQL 标识符。
     var column: String { "v\(rawValue)" }
@@ -86,6 +92,16 @@ struct TrendSample {
     let spacing: TimeInterval
     /// 本轮确实读取的整机标量，不包含其他来源的旧值。
     let values: [TrendValue]
+
+    /// 以采样时间排序，同一时刻按持久化标识排序，与数据库索引读取顺序一致。
+    static func ordered(_ lhs: TrendSample, _ rhs: TrendSample) -> Bool {
+        lhs.time == rhs.time ? lhs.id < rhs.id : lhs.time < rhs.time
+    }
+
+    /// 将同一批次的真实读数转换为可绘制点，保留缺失值、原始分段和估算标记。
+    func point(for reading: TrendValue) -> TrendPoint {
+        TrendPoint(id: id, time: time, value: reading.value, segment: segment, spacing: spacing, estimated: reading.estimated)
+    }
 }
 
 /// 绘图使用的单指标真实样本，保留极值和断线所需信息。
@@ -181,20 +197,41 @@ private struct DiskWriteQuery {
         for total in window.totals {
             let bytes = isPartial ? (UInt64(exactly: (Double(total.bytes) * fraction).rounded()) ?? total.bytes) : total.bytes
             guard bytes > 0 else { continue }
-            let sum = (totals[total.key]?.bytes ?? 0).addingReportingOverflow(bytes)
-            totals[total.key] = DiskWriteTotal(key: total.key, name: total.name, bundlePath: total.bundlePath,
-                                             bytes: sum.overflow ? .max : sum.partialValue)
+            addBytes(bytes, for: total)
         }
     }
 
-    /// 合并重复覆盖并在完整汇总之后截取排行，避免遗漏跨窗口逐步累积的应用。
-    func snapshot(limit: Int, error: String?) -> DiskWriteHistorySnapshot {
-        var coveredSeconds: TimeInterval = 0
-        var coveredUntil = start
-        for span in coverage.sorted(by: { $0.lowerBound < $1.lowerBound }) where span.upperBound > coveredUntil {
-            coveredSeconds += span.upperBound - max(span.lowerBound, coveredUntil)
-            coveredUntil = span.upperBound
+    /// 按归属键累加字节；完整小时与边界窗口使用同样的溢出保护。
+    private mutating func addBytes(_ bytes: UInt64, for total: DiskWriteTotal) {
+        let sum = (totals[total.key]?.bytes ?? 0).addingReportingOverflow(bytes)
+        totals[total.key] = DiskWriteTotal(key: total.key, name: total.name, bundlePath: total.bundlePath,
+                                         bytes: sum.overflow ? .max : sum.partialValue)
+    }
+
+    /// 合并完整小时的全部软件和已去重覆盖，最后才截取用户指定的排行数量。
+    mutating func merge(_ hour: DiskWriteQuery) {
+        coverage.append(contentsOf: hour.coverage)
+        for total in hour.totals.values { addBytes(total.bytes, for: total) }
+        estimated = estimated || hour.estimated
+    }
+
+    /// 合并相交或连续的实际采样区间，小时摘要只保留有间隙的边界。
+    mutating func mergeCoverage() {
+        var merged: [Range<TimeInterval>] = []
+        for span in coverage.sorted(by: { $0.lowerBound < $1.lowerBound }) {
+            if let last = merged.last, span.lowerBound <= last.upperBound {
+                merged[merged.count - 1] = last.lowerBound..<max(last.upperBound, span.upperBound)
+            } else {
+                merged.append(span)
+            }
         }
+        coverage = merged
+    }
+
+    /// 以覆盖区间的并集计算时长，跨小时重复覆盖也只计算一次。
+    mutating func snapshot(limit: Int, error: String?) -> DiskWriteHistorySnapshot {
+        mergeCoverage()
+        let coveredSeconds = coverage.reduce(0) { $0 + ($1.upperBound - $1.lowerBound) }
         let rows = totals.values.sorted {
             if $0.bytes != $1.bytes { return $0.bytes > $1.bytes }
             let order = $0.name.localizedStandardCompare($1.name)
@@ -204,11 +241,117 @@ private struct DiskWriteQuery {
     }
 }
 
+/// 七天读取按 Unix 整点划分；固定秒数使夏令时切换不会改变桶宽。
+private enum HistoryHour {
+    /// 缓存和曲线压缩使用相同的一小时宽度。
+    static let duration: TimeInterval = 3600
+
+    /// 计算包含时间戳的左闭右开区间起点。
+    static func start(_ time: TimeInterval) -> TimeInterval { floor(time / duration) * duration }
+}
+
+/// 周视图只缓存完整小时的摘要和边界小时的原始行，原始历史仍由 SQLite 完整保存。
+private final class WeeklyHistoryCache<Row, Summary> {
+    /// 内部小时可直接复用已汇总的数据。
+    private var summaries: [TimeInterval: Summary] = [:]
+    /// 首尾需要随窗口逐条裁剪；尚有待提交样本的小时也从原始行合并。
+    private var edges: [TimeInterval: [Row]] = [:]
+
+    /// 把成功提交的增量加入已读取的边界小时；迟到的记录使对应内部摘要失效。
+    /// 平时不持有周视图缓存，普通采样提交可直接返回。
+    func didCommit(_ rows: [Row], time: (Row) -> TimeInterval?, orderedBy: (Row, Row) -> Bool) {
+        guard !edges.isEmpty || !summaries.isEmpty else { return }
+        for row in rows {
+            guard let timestamp = time(row) else { continue }
+            let hour = HistoryHour.start(timestamp)
+            summaries.removeValue(forKey: hour)
+            guard let last = edges[hour]?.last else {
+                edges[hour]?.append(row)
+                continue
+            }
+            edges[hour]?.append(row)
+            if orderedBy(row, last) { edges[hour]?.sort(by: orderedBy) }
+        }
+    }
+
+    /// 删除可能包含已物理清理记录的小时，系统回拨后也不能从旧缓存读出这些样本。
+    func discard(through cutoff: TimeInterval) {
+        let boundary = HistoryHour.start(cutoff)
+        summaries = summaries.filter { $0.key > boundary }
+        edges = edges.filter { $0.key > boundary }
+    }
+
+    /// 退出周视图或物理清理历史时释放缓存，重开按当前数据库内容重建。
+    func clear() {
+        summaries.removeAll()
+        edges.removeAll()
+    }
+
+    /// 顺序访问所选时段，完整小时只汇总一次，边界每次按真实起止裁剪。
+    /// 读取失败的小时不缓存，下次刷新重新读取，其他可用小时仍可展示。
+    func visit(from start: TimeInterval, through end: TimeInterval, rawHours: Set<TimeInterval> = [],
+               read: (TimeInterval) -> (rows: [Row], complete: Bool), summarize: (TimeInterval, [Row]) -> Summary,
+               useSummary: (Summary) -> Void, useRows: (TimeInterval, [Row]) -> Void) -> Bool {
+        let first = HistoryHour.start(start), last = HistoryHour.start(end)
+        summaries = summaries.filter { $0.key >= first && $0.key <= last }
+        edges = edges.filter { $0.key >= first && $0.key <= last }
+        var readable = true
+        for hour in stride(from: first, through: last, by: HistoryHour.duration) {
+            let needsRows = hour == first || hour == last || rawHours.contains(hour)
+            if !needsRows, let summary = summaries[hour] {
+                useSummary(summary)
+                continue
+            }
+            let rows: [Row]
+            if let cached = edges[hour] {
+                rows = cached
+            } else {
+                let result = read(hour)
+                guard result.complete else {
+                    readable = false
+                    useRows(hour, result.rows)
+                    continue
+                }
+                rows = result.rows
+            }
+            if needsRows {
+                edges[hour] = rows
+                summaries.removeValue(forKey: hour)
+                useRows(hour, rows)
+            } else {
+                let summary = summarize(hour, rows)
+                summaries[hour] = summary
+                edges.removeValue(forKey: hour)
+                useSummary(summary)
+            }
+        }
+        return readable
+    }
+}
+
+/// 已落库的完整小时写入汇总；按结束时间分桶，跨整点窗口单独保留供查询边缘按比例裁剪。
+private struct DiskWriteHour {
+    /// 两端都位于小时内的所有软件总计及实际覆盖。
+    var whole: DiskWriteQuery
+    /// 起点在前一小时或更早的原始窗口，必须与查询左边界单独求交。
+    var crossing: [DiskWriteWindow] = []
+
+    /// 从同一小时内结束的写入记录生成可复用摘要，不提前按排行数量截断。
+    init(start: TimeInterval, windows: [DiskWriteWindow]) {
+        whole = DiskWriteQuery(start: start, end: start + HistoryHour.duration)
+        for window in windows {
+            if window.start < start { crossing.append(window) }
+            else { whole.add(window) }
+        }
+        whole.mergeCoverage()
+    }
+}
+
 /// 按稳定时间桶保留首点、末点和真实最小最大值；增量压缩不会抹掉已保留的尖峰。
 enum TrendDownsampler {
     /// 每条曲线通常最多约六百四十个点；断点和分段边界额外保留，禁止跨缺口合并。
     static func reduce(_ points: [TrendPoint], since start: TimeInterval, range: TrendRange) -> [TrendPoint] {
-        let width = max(1, Double(range.rawValue) / 160)
+        let width = range == .week ? HistoryHour.duration : max(1, Double(range.rawValue) / 160)
         var result: [TrendPoint] = []
         var first: TrendPoint?, last: TrendPoint?, minimum: TrendPoint?, maximum: TrendPoint?
         var bucket: Int64?
@@ -247,10 +390,14 @@ enum TrendDownsampler {
     }
 }
 
-/// 本地二十四小时资源历史；单一串行队列拥有连接、缓冲和事务，读取不会遇到提交中的空档。
+/// 本地七天资源历史；单一串行队列拥有连接、缓冲和事务，读取不会遇到提交中的空档。
 final class TrendHistoryStore {
     /// 主线程上的有效采样通知，仅当前可见趋势页订阅绘图。
     var onAppend: ((TrendSample) -> Void)?
+    /// 周视图复用已落盘的磁盘曲线小时摘要，缓冲中的新采样在查询时合并。
+    private let weeklyTrends = WeeklyHistoryCache<TrendSample, [TrendMetric: [TrendPoint]]>()
+    /// 周排行复用完整小时的软件总量，窗口首尾仍以原始字节和时间计算。
+    private let weeklyWrites = WeeklyHistoryCache<DiskWriteWindow, DiskWriteHour>()
     /// 所有 SQLite 操作和 pending 状态都限定在此低优先级队列。
     private let queue = DispatchQueue(label: "com.local.NetworkSpeedMonitor.trend-history", qos: .utility)
     /// 写连接不与系统 Powerlog 共用，失败也不影响实时菜单栏采集。
@@ -280,8 +427,8 @@ final class TrendHistoryStore {
     private static let maximumPending = 8192
     /// 写入窗口可包含多个应用，单独限制积压窗口数以约束存储故障时的内存。
     private static let maximumPendingDiskWrites = 512
-    /// 所有查询严格裁剪二十四小时，物理删除可比查询边界晚至下一次低频清理。
-    private static let retention: TimeInterval = 86400
+    /// 整机原始样本与进程写入窗口统一保留七天，物理删除可比查询边界晚至下一次低频清理。
+    private static let retention = TimeInterval(TrendRange.week.rawValue)
 
     /// 启动异步打开和分钟写入；不在主线程创建目录、查询或提交事务。
     init() {
@@ -330,7 +477,9 @@ final class TrendHistoryStore {
             var query = DiskWriteQuery(start: max(start, end - Self.retention), end: end)
             var error: String? = writeFailed ? "近期写入历史暂时无法保存" : nil
             if query.start.isFinite, query.end.isFinite, query.start < query.end {
-                if !openDatabase() || !readDiskWrites(into: &query) { error = "暂时无法读取磁盘写入历史" }
+                if !openDatabase() || !readDiskWrites(endingFrom: query.start.nextUp, startingBefore: query.end, visit: { query.add($0) }) {
+                    error = "暂时无法读取磁盘写入历史"
+                }
                 for window in pendingDiskWrites { query.add(window) }
             }
             let snapshot = query.snapshot(limit: limit, error: error)
@@ -338,26 +487,29 @@ final class TrendHistoryStore {
         }
     }
 
-    /// 顺序读取与指定时间相交的落库窗口；空值载荷表示本窗口确实采样且写入为零。
-    private func readDiskWrites(into query: inout DiskWriteQuery) -> Bool {
+    /// 通过结束时间索引读取窗口。普通排行读取与时段相交的窗口，周视图按整点读取左闭右开的桶。
+    /// 最右边单独读取结束时间在下一桶、实际起点却早于截止时刻的跨界记录。
+    private func readDiskWrites(endingFrom lower: TimeInterval, until upper: TimeInterval = .infinity,
+                                startingBefore end: TimeInterval, visit: (DiskWriteWindow) -> Void) -> Bool {
         guard let database else { return false }
-        let sql = "SELECT start,end,totals FROM disk_write_windows WHERE end > ? AND start < ? ORDER BY end"
+        let sql = "SELECT start,end,totals FROM disk_write_windows WHERE end >= ? AND end < ? AND start < ? ORDER BY end"
         var statement: OpaquePointer?
         guard sqlite3_prepare_v2(database, sql, -1, &statement, nil) == SQLITE_OK, let statement else { return false }
         defer { sqlite3_finalize(statement) }
-        guard sqlite3_bind_double(statement, 1, query.start) == SQLITE_OK,
-              sqlite3_bind_double(statement, 2, query.end) == SQLITE_OK else { return false }
+        guard sqlite3_bind_double(statement, 1, lower) == SQLITE_OK,
+              sqlite3_bind_double(statement, 2, upper) == SQLITE_OK,
+              sqlite3_bind_double(statement, 3, end) == SQLITE_OK else { return false }
         let decoder = JSONDecoder()
         var allReadable = true
         var status = sqlite3_step(statement)
         while status == SQLITE_ROW {
             let start = sqlite3_column_double(statement, 0), end = sqlite3_column_double(statement, 1)
             if sqlite3_column_type(statement, 2) == SQLITE_NULL {
-                query.add(DiskWriteWindow(start: start, end: end, totals: []))
+                visit(DiskWriteWindow(start: start, end: end, totals: []))
             } else if let data = sqlite3_column_blob(statement, 2),
                       let totals = try? decoder.decode([DiskWriteTotal].self,
                           from: Data(bytes: data, count: Int(sqlite3_column_bytes(statement, 2)))) {
-                query.add(DiskWriteWindow(start: start, end: end, totals: totals))
+                visit(DiskWriteWindow(start: start, end: end, totals: totals))
             } else {
                 allReadable = false
             }
@@ -369,7 +521,10 @@ final class TrendHistoryStore {
     /// 二级页面切换时在同一串行队列更新订阅；关闭页面后不再投递其曲线样本。
     func observe(metrics: [TrendMetric]) {
         let mask = metrics.reduce(Int64(0)) { $0 | $1.mask }
-        queue.async { [self] in observedMask = mask }
+        queue.async { [self] in
+            observedMask = mask
+            if mask & TrendMetric.diskRead.mask == 0 { clearWeeklyCaches() }
+        }
     }
 
     /// 仅在打开弹窗、正常退出或系统暂停时额外请求提交；UI 不等待落库即可显示内存数据。
@@ -383,44 +538,29 @@ final class TrendHistoryStore {
         }
     }
 
-    /// 在同一串行队列中读取库和待写样本，按标识去重；完成后由 UI 世代拒绝过期查询。
+    /// 读取普通档位的落库和待写样本，按标识去重；切换档位后由界面丢弃过期结果。
     func load(metrics: [TrendMetric], range: TrendRange, completion: @escaping (TrendSnapshot) -> Void) {
         queue.async { [self] in
             let end = Date().timeIntervalSince1970, start = end - Double(range.rawValue)
+            clearWeeklyCaches()
             var series: [TrendMetric: [TrendPoint]] = [:]
-            var seen = Set<Int64>()
             var error: String? = writeFailed ? "近期趋势暂时无法保存，退出后可能丢失" : nil
-            if openDatabase(), let database {
-                let columns = metrics.map(\.column).joined(separator: ",")
-                let mask = metrics.reduce(Int64(0)) { $0 | $1.mask }
-                let sql = "SELECT id,time,segment,spacing,estimated,mask,\(columns) FROM samples WHERE time>=? AND time<=? AND (mask & ?) != 0 ORDER BY time,id"
-                var statement: OpaquePointer?
-                if sqlite3_prepare_v2(database, sql, -1, &statement, nil) == SQLITE_OK, let statement {
-                    defer { sqlite3_finalize(statement) }
-                    sqlite3_bind_double(statement, 1, start); sqlite3_bind_double(statement, 2, end)
-                    sqlite3_bind_int64(statement, 3, mask)
-                    var status = sqlite3_step(statement)
-                    while status == SQLITE_ROW {
-                        let id = sqlite3_column_int64(statement, 0), time = sqlite3_column_double(statement, 1)
-                        let segment = String(cString: sqlite3_column_text(statement, 2))
-                        let spacing = sqlite3_column_double(statement, 3), estimated = sqlite3_column_int64(statement, 4)
-                        let sampled = sqlite3_column_int64(statement, 5)
-                        seen.insert(id)
-                        for (index, metric) in metrics.enumerated() where sampled & metric.mask != 0 {
-                            let value = sqlite3_column_type(statement, Int32(index + 6)) == SQLITE_NULL
-                                ? nil : sqlite3_column_double(statement, Int32(index + 6))
-                            series[metric, default: []].append(TrendPoint(id: id, time: time, value: value,
-                                segment: segment, spacing: spacing, estimated: estimated & metric.mask != 0))
-                        }
-                        status = sqlite3_step(statement)
+            let available = openDatabase()
+            var pendingIDs = Set(pending.map(\.id))
+            if !available {
+                error = "暂时无法保存或读取较早的趋势记录"
+            } else {
+                let readable = readSamples(metrics: metrics, from: start, until: end.nextUp) { sample in
+                    pendingIDs.remove(sample.id)
+                    for value in sample.values {
+                        series[value.metric, default: []].append(sample.point(for: value))
                     }
-                    if status != SQLITE_DONE { error = "暂时无法读取较早的趋势记录" }
-                } else { error = "暂时无法读取较早的趋势记录" }
-            } else { error = "暂时无法保存或读取较早的趋势记录" }
-            for sample in pending where sample.time >= start && sample.time <= end && !seen.contains(sample.id) {
+                }
+                if !readable { error = "暂时无法读取较早的趋势记录" }
+            }
+            for sample in pending where sample.time >= start && sample.time <= end && pendingIDs.contains(sample.id) {
                 for value in sample.values where metrics.contains(value.metric) {
-                    series[value.metric, default: []].append(TrendPoint(id: sample.id, time: sample.time,
-                        value: value.value, segment: sample.segment, spacing: sample.spacing, estimated: value.estimated))
+                    series[value.metric, default: []].append(sample.point(for: value))
                 }
             }
             for metric in metrics {
@@ -435,6 +575,121 @@ final class TrendHistoryStore {
             let snapshot = TrendSnapshot(series: series, watermark: nextID, end: end, error: error)
             DispatchQueue.main.async { completion(snapshot) }
         }
+    }
+
+    /// 通过已有时间索引按实际采样顺序读取指定列，半开区间保证相邻小时互不重复。
+    private func readSamples(metrics: [TrendMetric], from start: TimeInterval, until end: TimeInterval,
+                             visit: (TrendSample) -> Void) -> Bool {
+        guard let database else { return false }
+        let columns = metrics.map(\.column).joined(separator: ",")
+        let mask = metrics.reduce(Int64(0)) { $0 | $1.mask }
+        let sql = "SELECT id,time,segment,spacing,estimated,mask,\(columns) FROM samples WHERE time>=? AND time<? AND (mask & ?) != 0 ORDER BY time,id"
+        var statement: OpaquePointer?
+        guard sqlite3_prepare_v2(database, sql, -1, &statement, nil) == SQLITE_OK, let statement else { return false }
+        defer { sqlite3_finalize(statement) }
+        sqlite3_bind_double(statement, 1, start)
+        sqlite3_bind_double(statement, 2, end)
+        sqlite3_bind_int64(statement, 3, mask)
+        var status = sqlite3_step(statement)
+        while status == SQLITE_ROW {
+            let sampled = sqlite3_column_int64(statement, 5), estimated = sqlite3_column_int64(statement, 4)
+            let values = metrics.enumerated().compactMap { index, metric -> TrendValue? in
+                guard sampled & metric.mask != 0 else { return nil }
+                let column = Int32(index + 6)
+                let value = sqlite3_column_type(statement, column) == SQLITE_NULL ? nil : sqlite3_column_double(statement, column)
+                return TrendValue(metric: metric, value: value, estimated: estimated & metric.mask != 0)
+            }
+            visit(TrendSample(id: sqlite3_column_int64(statement, 0), time: sqlite3_column_double(statement, 1),
+                              segment: String(cString: sqlite3_column_text(statement, 2)), spacing: sqlite3_column_double(statement, 3),
+                              values: values))
+            status = sqlite3_step(statement)
+        }
+        return status == SQLITE_DONE
+    }
+
+    /// 一次后台读取给两张周曲线和写入榜同一个截止时间；只有七天磁盘详情调用此入口。
+    func loadDiskWeek(limit: Int, completion: @escaping (TrendSnapshot, DiskWriteHistorySnapshot) -> Void) {
+        queue.async { [self] in
+            let end = Date().timeIntervalSince1970, start = end - Self.retention
+            let available = openDatabase()
+            var series: [TrendMetric: [TrendPoint]] = [:]
+            let metrics = TrendMetric.diskMetrics
+            let pendingByHour = Dictionary(grouping: pending.filter { sample in
+                sample.time >= start && sample.time <= end && sample.values.contains { metrics.contains($0.metric) }
+            }, by: { HistoryHour.start($0.time) })
+
+            // 每小时的首末读数是真实边缘；跨桶时用原采样间隔识别休眠或停采。
+            func join(_ chunk: [TrendMetric: [TrendPoint]]) {
+                for (metric, points) in chunk {
+                    guard var first = points.first else { continue }
+                    if let previous = series[metric]?.last {
+                        first.breakBefore = first.breakBefore || first.time - previous.time > max(3, previous.spacing * 3)
+                    }
+                    series[metric, default: []].append(first)
+                    series[metric, default: []].append(contentsOf: points.dropFirst())
+                }
+            }
+            let readable = weeklyTrends.visit(from: start, through: end, rawHours: Set(pendingByHour.keys), read: { hour in
+                var rows: [TrendSample] = []
+                let complete = available && readSamples(metrics: metrics, from: hour, until: hour + HistoryHour.duration) { rows.append($0) }
+                return (rows, complete)
+            }, summarize: { _, rows in Self.diskHourPoints(rows) }, useSummary: join, useRows: { hour, rows in
+                var visible = rows.filter { $0.time >= start && $0.time <= end }
+                if let uncommitted = pendingByHour[hour] {
+                    visible.append(contentsOf: uncommitted)
+                    visible.sort(by: TrendSample.ordered)
+                }
+                join(Self.diskHourPoints(visible))
+            })
+            let error = !readable ? "暂时无法读取较早的趋势记录" : (writeFailed ? "近期趋势暂时无法保存" : nil)
+            let trend = TrendSnapshot(series: series, watermark: nextID, end: end, error: error)
+            let ranking = weeklyWriteSnapshot(from: start, through: end, limit: limit, available: available)
+            DispatchQueue.main.async { completion(trend, ranking) }
+        }
+    }
+
+    /// 按真实采样顺序压缩一个小时，独立保留各指标的首末点、峰谷、无效读数和采样间隙。
+    private static func diskHourPoints(_ samples: [TrendSample]) -> [TrendMetric: [TrendPoint]] {
+        var points: [TrendMetric: [TrendPoint]] = [:]
+        for sample in samples {
+            for value in sample.values where TrendMetric.diskMetrics.contains(value.metric) {
+                var point = sample.point(for: value)
+                if let previous = points[value.metric]?.last {
+                    point.breakBefore = point.time - previous.time > max(3, previous.spacing * 3)
+                }
+                points[value.metric, default: []].append(point)
+            }
+        }
+        return points.mapValues { TrendDownsampler.reduce($0, since: -.infinity, range: .week) }
+    }
+
+    /// 整点之间复用已提交的全部应用汇总，首尾、跨界及未提交窗口仍逐条按实际重叠时长累计。
+    private func weeklyWriteSnapshot(from start: TimeInterval, through end: TimeInterval, limit: Int,
+                                     available: Bool) -> DiskWriteHistorySnapshot {
+        var query = DiskWriteQuery(start: start, end: end)
+        let readable = weeklyWrites.visit(from: start, through: end, read: { hour in
+            let upper = hour + HistoryHour.duration
+            var rows: [DiskWriteWindow] = []
+            let complete = available && readDiskWrites(endingFrom: hour, until: upper, startingBefore: upper) { rows.append($0) }
+            return (rows, complete)
+        }, summarize: DiskWriteHour.init, useSummary: { hour in
+            for window in hour.crossing { query.add(window) }
+            query.merge(hour.whole)
+        }, useRows: { _, rows in
+            for window in rows { query.add(window) }
+        })
+        // 少数跨越当前小时右端的窗口也可能与查询相交，使用结束时间索引从下一小时开始读取。
+        let nextHour = HistoryHour.start(end) + HistoryHour.duration
+        let tailReadable = available && readDiskWrites(endingFrom: nextHour, startingBefore: end) { query.add($0) }
+        for window in pendingDiskWrites { query.add(window) }
+        let error = !readable || !tailReadable ? "暂时无法读取磁盘写入历史" : (writeFailed ? "近期写入历史暂时无法保存" : nil)
+        return query.snapshot(limit: limit, error: error)
+    }
+
+    /// 离开七天档释放所有小时摘要和首尾原始记录，后台采样无需维护视图缓存。
+    private func clearWeeklyCaches() {
+        weeklyTrends.clear()
+        weeklyWrites.clear()
     }
 
     /// 正常退出时等待最后一个批次提交并关闭连接，不遗留独立采集进程。
@@ -518,6 +773,11 @@ final class TrendHistoryStore {
             guard sqlite3_exec(database, "BEGIN IMMEDIATE", nil, nil, nil) == SQLITE_OK else { writeFailed = true; return }
             if writePendingSamples(to: database), writePendingDiskWrites(to: database),
                sqlite3_exec(database, "COMMIT", nil, nil, nil) == SQLITE_OK {
+                // 回滚前缓冲仍独立参与查询，只有成功提交的数据才进入已落盘的缓存。
+                weeklyTrends.didCommit(pending, time: { sample in
+                    sample.values.contains { TrendMetric.diskMetrics.contains($0.metric) } ? sample.time : nil
+                }, orderedBy: TrendSample.ordered)
+                weeklyWrites.didCommit(pendingDiskWrites, time: { $0.end }, orderedBy: { $0.end < $1.end })
                 pending.removeAll(keepingCapacity: true)
                 pendingDiskWrites.removeAll(keepingCapacity: true)
                 writeFailed = false
@@ -583,6 +843,8 @@ final class TrendHistoryStore {
         guard let database, lastCleanup == 0 || uptime - lastCleanup >= 3600 else { return }
         let cutoff = now - Self.retention
         var status = deleteExpired("DELETE FROM samples WHERE time < ?", before: cutoff, from: database)
+        weeklyTrends.discard(through: cutoff)
+        weeklyWrites.discard(through: cutoff)
         let deletedRows = status == SQLITE_DONE ? sqlite3_changes(database) : 0
         if status == SQLITE_DONE {
             status = deleteExpired("DELETE FROM disk_write_windows WHERE end <= ?", before: cutoff, from: database)

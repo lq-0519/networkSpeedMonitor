@@ -585,8 +585,11 @@ enum Diagnostics {
         rangeMonitor.setRange(.week)
         check(rangeMonitor.range == .week && !rangeMonitor.loading && rangeMonitor.snapshot == nil,
               "隐藏时切换只改变范围，不触发数据库或归档读取")
-        check(TrendRange.allCases.map(\.rawValue) == [60, 600, 3600, 86400],
-              "新增趋势只提供一分钟、十分钟、一小时和二十四小时")
+        check(ResourceSection.disk.trendRanges.map(\.rawValue) == [60, 600, 86400, 7 * 86400],
+              "磁盘趋势按顺序显示一分钟、十分钟、二十四小时和七天")
+        check(ResourceSection.allCases.filter { $0 != .disk }.allSatisfy {
+            $0.trendRanges == [.minute, .tenMinutes, .hour, .day]
+        } && TrendRange.defaultRange == .tenMinutes, "其他资源仍用原四档，各资源趋势默认十分钟")
         /// 构造确定的真实时间点，验证长窗口压缩仍保留极值、缺失和生命周期边界。
         func trendPoint(_ index: Int, value: Double?, breakBefore: Bool = false) -> TrendPoint {
             TrendPoint(id: Int64(index), time: Double(index * 2), value: value,

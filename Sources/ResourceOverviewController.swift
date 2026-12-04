@@ -15,6 +15,11 @@ enum ResourceSection: CaseIterable {
     /// 各物理风扇的轻量历史转速曲线。
     case fan
 
+    /// 趋势按钮按此顺序显示和解析选择；只有磁盘提供七天窗口。
+    var trendRanges: [TrendRange] {
+        self == .disk ? [.minute, .tenMinutes, .day, .week] : [.minute, .tenMinutes, .hour, .day]
+    }
+
     /// 概览行使用的用户可读名称。
     var title: String {
         switch self {

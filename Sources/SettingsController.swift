@@ -118,9 +118,9 @@ final class SettingsController: NSWindowController {
         root.addArrangedSubview(cpuAuthorizationStatus)
         cpuAuthorizationStatus.widthAnchor.constraint(equalTo: root.widthAnchor).isActive = true
         diskHistoryToggle.target = self; diskHistoryToggle.action = #selector(changeDiskWriteHistory)
-        diskHistoryToggle.toolTip = "需要管理员采集权限。弹窗关闭后约每十秒记录各软件的写入量，保留最近二十四小时。"
+        diskHistoryToggle.toolTip = "需要管理员采集权限。弹窗关闭后约每十秒记录各软件的写入量，保留最近7天。"
         root.addArrangedSubview(diskHistoryToggle)
-        let note = NSTextField(wrappingLabelWithString: "整机趋势与写入记录保留最近24小时，可查看1分钟、10分钟、1小时或24小时。功率与风扇后台低频读取。实时应用排行在弹窗打开时采集，显示数量分别保存。CPU 与内存展开的子进程最多10个。锁屏、息屏或休眠暂停，缺失区间不补零。")
+        let note = NSTextField(wrappingLabelWithString: "整机趋势与写入记录保留最近7天。磁盘趋势可查看1分钟、10分钟、24小时或7天，其他资源趋势最长可查看24小时。功率与风扇后台低频读取。实时应用排行在弹窗打开时采集，显示数量分别保存。CPU 与内存展开的子进程最多10个。锁屏、息屏或休眠暂停，缺失区间不补零。")
         note.font = .systemFont(ofSize: 11); note.textColor = .secondaryLabelColor
         root.addArrangedSubview(note); note.widthAnchor.constraint(equalTo: root.widthAnchor).isActive = true
     }

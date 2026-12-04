@@ -214,6 +214,7 @@ final class DiskPanelController: NSViewController, NSTableViewDataSource, NSTabl
     /// 覆盖时长取整秒；及时区分首次样本的不足一秒和确实未采集。
     private static func coverageText(_ duration: TimeInterval) -> String {
         let seconds = Int(max(0, duration).rounded(.down))
+        if seconds >= 86400 { return "\(seconds / 86400)天\(seconds % 86400 / 3600)小时" }
         if seconds >= 3600 { return "\(seconds / 3600)小时\(seconds % 3600 / 60)分" }
         if seconds >= 60 { return "\(seconds / 60)分\(seconds % 60)秒" }
         if seconds == 0 && duration > 0 { return "<1秒" }

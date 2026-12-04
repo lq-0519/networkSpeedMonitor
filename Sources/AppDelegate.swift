@@ -37,7 +37,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private let memory = MemoryMonitor(systemManagedExternally: true)
     /// 系统盘容量共用后台轻量读取，管理员进程磁盘排行仍按需运行。
     private let disk = DiskMonitor(systemManagedExternally: true)
-    /// 全应用共用最近二十四小时的本地精简历史，独立于系统电量 Powerlog。
+    /// 全应用共用最近七天的本地资源历史，独立于系统电量 Powerlog。
     private let history = TrendHistoryStore()
     /// 复用 CPU 唤醒周期，后台不枚举进程，不创建额外高频定时器。
     private lazy var trendSampler = TrendSampler(history: history)

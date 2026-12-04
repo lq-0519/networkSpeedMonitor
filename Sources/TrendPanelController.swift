@@ -54,7 +54,7 @@ final class ResourceTrendController: NSViewController {
     private let powerFlow: PowerFlowPanelController?
     /// 自行采集的曲线固定四档，初次及关闭一级弹窗后统一恢复十分钟。
     private var range: TrendRange = .defaultRange
-    /// 不同来源的真实曲线点，隐藏时释放，不缓存二十四小时的所有资源。
+    /// 不同来源的真实曲线点，隐藏时释放，不缓存已关闭页面的资源。
     private var series: [TrendMetric: [TrendPoint]] = [:]
     /// 当前快照包含的最后一个采样标识，实时通知据此去重。
     private var watermark: Int64 = 0
@@ -72,8 +72,8 @@ final class ResourceTrendController: NSViewController {
     private var diskHistoryRequest: UUID?
     /// 以单调时钟限制滚动查询，系统日期调整不会导致密集刷新。
     private var lastDiskHistoryRequest: TimeInterval = -.infinity
-    /// 所有新趋势共用的四档范围控件。
-    private let rangeControl = NSSegmentedControl(labels: TrendRange.allCases.map(\.title), trackingMode: .selectOne, target: nil, action: nil)
+    /// 当前资源的四档范围控件。
+    private lazy var rangeControl = NSSegmentedControl(labels: section.trendRanges.map(\.title), trackingMode: .selectOne, target: nil, action: nil)
     /// 当前资源的一至两张轻量原生曲线；功率三项和磁盘读写分别共享坐标区域。
     private var charts: [TrendChartView] = []
     /// 图表组只包含当前资源的实时趋势，不承载系统电量历史。
@@ -145,7 +145,7 @@ final class ResourceTrendController: NSViewController {
         let title = NSTextField(labelWithString: section == .power ? "功率趋势" : "\(section.title)趋势")
         title.font = .systemFont(ofSize: 13, weight: .semibold)
         rangeControl.controlSize = .small
-        rangeControl.selectedSegment = TrendRange.allCases.firstIndex(of: range) ?? -1
+        rangeControl.selectedSegment = section.trendRanges.firstIndex(of: range) ?? -1
         rangeControl.target = self; rangeControl.action = #selector(changeRange)
         rangeControl.setAccessibilityLabel("\(section.title)趋势时间范围")
         let header = NSStackView(views: [title, NSView(), rangeControl])
@@ -271,13 +271,18 @@ final class ResourceTrendController: NSViewController {
         range = .defaultRange
         batteryHistory?.resetRange()
         if isViewLoaded {
-            rangeControl.selectedSegment = TrendRange.allCases.firstIndex(of: range) ?? -1
+            rangeControl.selectedSegment = section.trendRanges.firstIndex(of: range) ?? -1
         }
     }
 
     /// 合并尚未入库的实时样本；数据库提交完成不会改变曲线或导致重复绘制。
     func receive(_ sample: TrendSample) {
         guard visible, !loading, sample.id > watermark else { return }
+        if range == .week {
+            let uptime = ProcessInfo.processInfo.systemUptime
+            if uptime - lastDiskHistoryRequest >= Self.diskHistoryRefreshInterval { loadDiskWeek() }
+            return
+        }
         let relevant = sample.values.filter { metrics.contains($0.metric) }
         guard !relevant.isEmpty else { return }
         watermark = sample.id
@@ -320,8 +325,8 @@ final class ResourceTrendController: NSViewController {
 
     /// 固定四档切换只读取历史，不修改采样器和设置中的刷新周期。
     @objc private func changeRange() {
-        guard TrendRange.allCases.indices.contains(rangeControl.selectedSegment) else { return }
-        range = TrendRange.allCases[rangeControl.selectedSegment]
+        guard section.trendRanges.indices.contains(rangeControl.selectedSegment) else { return }
+        range = section.trendRanges[rangeControl.selectedSegment]
         reload()
     }
 
@@ -332,6 +337,10 @@ final class ResourceTrendController: NSViewController {
         diskHistoryRequest = nil; lastDiskHistoryRequest = -.infinity; diskHistoryEnd = nil
         diskHistoryRanking?.showWriteHistoryLoading()
         series.removeAll(); end = Date().timeIntervalSince1970; updateHistoryError(nil); render()
+        if range == .week {
+            loadDiskWeek()
+            return
+        }
         history.load(metrics: metrics, range: range) { [weak self] snapshot in
             guard let self, self.visible, self.epoch == current else { return }
             self.loading = false; self.series = snapshot.series; self.watermark = snapshot.watermark
@@ -340,6 +349,25 @@ final class ResourceTrendController: NSViewController {
             self.updateHistoryError(snapshot.error)
             self.render()
             self.refreshDiskHistory(through: snapshot.end)
+        }
+    }
+
+    /// 周视图按时段榜的十秒节奏异步刷新，同一次快照同时更新读写图、容量图与累计排行。
+    /// 刷新期间保留上一帧；切换页面或档位后，旧请求不能覆盖新选择。
+    private func loadDiskWeek() {
+        let current = epoch
+        loading = true
+        lastDiskHistoryRequest = ProcessInfo.processInfo.systemUptime
+        history.loadDiskWeek(limit: RankingPreferences.count(for: .disk)) { [weak self] trend, ranking in
+            guard let self, self.visible, self.epoch == current else { return }
+            self.loading = false
+            self.series = trend.series
+            self.watermark = trend.watermark
+            self.end = trend.end
+            self.diskHistoryEnd = trend.end
+            self.updateHistoryError(trend.error)
+            self.diskHistoryRanking?.showWriteHistory(ranking, range: .week)
+            self.render()
         }
     }
 
@@ -536,7 +564,12 @@ private final class TrendChartView: NSView {
                      rect: NSRect(x: 0, y: y - 6, width: plot.minX - 6, height: 12),
                      color: .labelColor, weight: .medium, alignment: .right)
         }
-        timeFormatter.dateFormat = range == .minute ? "HH:mm:ss" : (range == .day ? "M/d HH:mm" : "HH:mm")
+        switch range {
+        case .minute: timeFormatter.dateFormat = "HH:mm:ss"
+        case .tenMinutes, .hour: timeFormatter.dateFormat = "HH:mm"
+        case .day: timeFormatter.dateFormat = "M/d HH:mm"
+        case .week: timeFormatter.dateFormat = "M/d"
+        }
         for fraction in [0.0, 0.5, 1.0] {
             let time = end - Double(range.rawValue) * (1 - fraction)
             let x = plot.minX + CGFloat(fraction) * plot.width
@@ -637,7 +670,7 @@ private final class TrendChartView: NSView {
 
     /// 在悬浮竖线正下方绘制对应横轴时间，并限制在绘图区内以免靠近两端时被窗口裁剪。
     private func drawHoverTime(_ time: TimeInterval) {
-        timeFormatter.dateFormat = range == .day ? "M/d HH:mm" : "HH:mm:ss"
+        timeFormatter.dateFormat = (range == .day || range == .week) ? "M/d HH:mm" : "HH:mm:ss"
         let text = timeFormatter.string(from: Date(timeIntervalSince1970: time))
         let font = NSFont.monospacedDigitSystemFont(ofSize: 9, weight: .medium)
         let width = ceil((text as NSString).size(withAttributes: [.font: font]).width) + 10
