@@ -177,7 +177,8 @@ final class PowerMonitor {
                 let sampledAt = Date()
                 let snapshot = PowerReader.read()
                 let fanSnapshot = self?.smc.map { FanReader.read(using: $0) } ?? nil
-                let componentSnapshot = self?.components?.sample(smc: self?.smc, external: snapshot?.external)
+                let componentSnapshot = self?.components?.sample(smc: self?.smc, power: snapshot,
+                                                                  fanIndices: fanSnapshot?.fans.map(\.index) ?? [])
                 DispatchQueue.main.async { [weak self] in
                     guard let self, self.visible, self.epoch == current else { return }
                     self.onSample?(snapshot, fanSnapshot, sampledAt, seconds)

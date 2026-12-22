@@ -1,7 +1,7 @@
 import AppKit
 import QuartzCore
 
-/// 流向图专用的显示快照；仅在显示层按一位小数去重，底层采样与历史始终保留原始读数。
+/// 流向图专用的显示快照；按界面精度去重，底层采样与历史始终保留原始读数。
 private struct PowerFlowValues: Equatable {
     /// 外部电源是否接通，决定左列显示适配器还是放电电池。
     let external: Bool
@@ -15,23 +15,25 @@ private struct PowerFlowValues: Equatable {
     let adapterLoss: Double?
     /// 实际可读部件及估算余量，缺失部件没有字典条目。
     let parts: [PowerComponent: Double]
-    /// CPU、GPU、屏幕固定在前三行，其余按未舍入功率降序补足六项，其他固定在最后。
-    /// 固定部件缺失读数时仍保留位置并显示未知，其余未知值仅在有空位时显示。
+    /// CPU、GPU、屏幕固定在前三行，其余按未舍入功率补足六项，折叠项和两种差额单独置后。
+    /// 固定部件缺失读数时仍保留位置并显示未知；折叠仅合并已读的部件。
     let orderedComponents: [PowerComponent]
     /// 说明首次采集、缺失字段或不同采样口径，不向用户暴露私有接口实现。
     let note: String
     /// 悬停说明保留完整未知类别、估算口径与合并项，即使六个独立部件的限制隐藏某项也能查看其状态。
     let details: String
 
-    /// 从同轮读取结果产生展示数据；负余量保持未知，所有原始部件读数不会按总量缩放。
+    /// 用 `power` 显示供电状态、输入和电池净功率；`components` 提供独立部件及同窗对账。
+    /// 优先用同窗 PSTR 显示整机负载，不用单帧读数减部件区间均值，也不按总量缩放分项。
     init(power: PowerSnapshot, components: PowerComponentSnapshot?) {
         external = power.external
-        input = Self.rounded(power.inputWatts); system = Self.rounded(power.systemWatts)
+        let balance = components?.balance
+        input = Self.rounded(power.inputWatts); system = Self.rounded(balance?.system ?? power.systemWatts)
         battery = Self.rounded(power.batteryWatts)
         adapterLoss = Self.rounded(power.adapterLossWatts)
-        let measured = (components?.watts ?? [:]).filter { $0.key != .other }
+        let measured = components?.watts ?? [:]
         let expected = Set(PowerComponent.coreComponents).union(components?.availableComponents ?? []).union(measured.keys)
-        let candidates = PowerComponent.allCases.filter { $0 != .other && expected.contains($0) }
+        let candidates = PowerComponent.allCases.filter { expected.contains($0) }
         // 三个核心部件始终保留相同位置，避免功率变化或暂时无读数时行顺序跳动。
         let fixedComponents: [PowerComponent] = [.cpu, .gpu, .display]
         let sorted = candidates.filter { !fixedComponents.contains($0) }.sorted {
@@ -39,37 +41,50 @@ private struct PowerFlowValues: Equatable {
             if left != right { return left > right }
             return (PowerComponent.allCases.firstIndex(of: $0) ?? 0) < (PowerComponent.allCases.firstIndex(of: $1) ?? 0)
         }
-        // 六项总数包含三个固定部件；剩余名额按真实功率选取，未展开项继续合并到其他。
+        // 六项总数包含三个固定部件；剩余名额按真实功率选取，未展开读数不混进差额。
         let remainingSlots = 6 - fixedComponents.count
         let selected = fixedComponents + Array(sorted.prefix(remainingSlots))
-        let folded = sorted.dropFirst(remainingSlots)
+        let folded = sorted.dropFirst(remainingSlots).filter { measured[$0] != nil }
         let unknown = candidates.filter { measured[$0] == nil }
-        let foldedWatts = folded.reduce(0) { $0 + (measured[$1] ?? 0) }
         var displayed = measured.filter { selected.contains($0.key) }
-        let sum = measured.values.reduce(0, +)
-        let mismatch = power.systemWatts.map { sum > $0 } ?? false
-        if let total = power.systemWatts, sum <= total {
-            displayed[.other] = (total - sum) + foldedWatts
-        }
-        parts = displayed.mapValues { ($0 * 10).rounded() / 10 }
-        orderedComponents = selected + [.other]
+        if !folded.isEmpty { displayed[.folded] = folded.reduce(0) { $0 + (measured[$1] ?? 0) } }
+        displayed[.chipRemainder] = balance?.chipRemainder
+        displayed[.other] = balance?.systemRemainder
+        parts = displayed.mapValues { $0 < 1 ? ($0 * 1_000).rounded() / 1_000 : ($0 * 10).rounded() / 10 }
+        orderedComponents = selected + (folded.isEmpty ? [] : [.folded])
+            + (balance?.package == nil ? [] : [.chipRemainder]) + [.other]
         if components?.measuring == true {
-            note = "正在采集部件功耗…"
-        } else if mismatch {
-            note = "部件与整机采样口径不同，保留各自读数"
-        } else if measured.keys.allSatisfy({ $0 == .display }) {
-            note = "部件功耗暂不可用；— 表示未知"
-        } else if !unknown.isEmpty {
-            note = "\(unknown.map(\.title).joined(separator: "、"))未知，其他含未测量负载"
+            note = "正在对齐整机与部件采样…"
+        } else if balance?.conflict == true {
+            note = "整机与部件读数暂不一致，差额不计算"
+        } else if balance?.systemRemainder == nil {
+            note = "同窗读数不足；— 表示未知"
+        } else if let package = balance?.package {
+            note = "芯片封装 \(PowerFlowPanelController.partWatts(package)) · 未归因是同窗差额"
         } else {
-            note = "CPU、GPU、屏幕固定在前，其余按功率排序"
+            note = "未归因是同窗差额，不代表特定硬件"
         }
-        var explanations = [note, "部件功耗来自系统模型估算，屏幕仅表示内置背光；其他包含差值估算和未展开部件。"]
-        if power.estimated { explanations.append("整机与电池功率由电压电流或收支推算。") }
+        var explanations = [note, "芯片部件来自系统能耗模型；屏幕仅指内置背光，SSD 仅指 NAND 供电轨。风扇按实读电压、电流计算。"]
+        if let total = balance?.system {
+            explanations.append("同窗整机（SMC）：" + PowerFlowPanelController.watts(total))
+            if let telemetry = balance?.telemetry {
+                explanations.append("同窗整机（电源遥测）：" + PowerFlowPanelController.watts(telemetry))
+            } else {
+                explanations.append("电源遥测没有足够新的同窗读数，本次按 SMC 整机功率对账。")
+            }
+        } else if power.estimated {
+            explanations.append("当前整机读数为电压电流或收支推算，不用于计算差额。")
+        }
+        if let package = balance?.package {
+            explanations.append("芯片封装：" + PowerFlowPanelController.partWatts(package)
+                + "，包含芯片分项及芯片内未细分，不重复相加。整机未归因不包含芯片内差额。")
+        } else {
+            explanations.append("没有可用封装总量时，整机未归因可能包含未能独立读取的芯片负载。")
+        }
         if !unknown.isEmpty { explanations.append("未知项：" + unknown.map(\.title).joined(separator: "、")) }
         if !folded.isEmpty {
-            explanations.append("合并项：" + folded.map {
-                $0.title + " " + PowerFlowPanelController.watts(measured[$0])
+            explanations.append("已读未展开：" + folded.map {
+                $0.title + " " + PowerFlowPanelController.partWatts(measured[$0])
             }.joined(separator: "、"))
         }
         if power.external { explanations.append("适配器损耗是输入上游估算，不计入 Mac 运行耗电。") }
@@ -182,6 +197,12 @@ final class PowerFlowPanelController: NSViewController {
         guard let value else { return "—" }
         return String(format: "%.1f W", abs(value))
     }
+
+    /// `value` 为部件瓦数，不足一瓦时显示毫瓦，以免低功耗部件被一位小数舍成 0 W。
+    fileprivate static func partWatts(_ value: Double?) -> String {
+        guard let value else { return "—" }
+        return value < 0.9995 ? String(format: "%.0f mW", value * 1_000) : watts(value)
+    }
 }
 
 /// 静态功率带仅在快照或尺寸变化时绘制；圆点最多十六个，由系统合成器以十五帧上限移动。
@@ -277,12 +298,12 @@ private final class PowerFlowDiagramView: NSView {
         clearTracks(); updateParticles(); needsDisplay = true
     }
 
-    /// 映射系统部件色，其他负载使用中性色；标签仍保持系统文字色。
+    /// 为 `component` 选择系统颜色，折叠分项及未归因差额使用中性色。
     private func color(for component: PowerComponent) -> NSColor {
         switch component {
         case .cpu: return .systemBlue
         case .gpu: return .systemOrange
-        case .memory: return .systemGreen
+        case .memory, .dcs, .memoryController: return .systemGreen
         case .display: return .systemYellow
         case .ane: return .systemPink
         case .videoEncode: return .systemTeal
@@ -291,11 +312,15 @@ private final class PowerFlowDiagramView: NSView {
         case .imageScale: return .systemMint
         case .proRes: return .systemRed
         case .jpeg: return .systemBrown
-        case .other: return .secondaryLabelColor
+        case .ssd: return .systemBrown
+        case .wifi: return .systemTeal
+        case .fans: return .systemCyan
+        case .package, .chipRemainder: return .tertiaryLabelColor
+        case .folded, .other: return .secondaryLabelColor
         }
     }
 
-    /// 三列共用瓦数比例，右侧最多七行按本轮排序共用节点、文字和流带中心；零值与缺失值不生成假的流量。
+    /// 三列共用瓦数比例，右侧最多九行按本轮排序共用节点、文字和流带中心；零值与缺失值不生成假流量。
     private func rebuild() {
         nodes.removeAll(keepingCapacity: true); bands.removeAll(keepingCapacity: true)
         guard let values, bounds.width >= 300, bounds.height > 50 else {
@@ -359,7 +384,7 @@ private final class PowerFlowDiagramView: NSView {
             nodes.append(Node(key: component.rawValue,
                               rect: CGRect(x: partX, y: centerY - nodeHeight / 2, width: 6, height: nodeHeight),
                               color: color(for: component),
-                              text: name + "\n" + PowerFlowPanelController.watts(values.parts[component])))
+                              text: name + "\n" + PowerFlowPanelController.partWatts(values.parts[component])))
         }
 
         /// 根据已知流量构造真实厚度，太小或未知的功率不创建运动带。
