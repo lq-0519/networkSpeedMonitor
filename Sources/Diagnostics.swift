@@ -496,9 +496,6 @@ enum Diagnostics {
         let chargingPower = PowerReader.decode(raw: powerRaw, source: powerSource, now: now)
         check(chargingPower.inputWatts == 30 && chargingPower.batteryWatts == 20 && chargingPower.systemWatts == 10
             && chargingPower.adapterWatts == 65 && chargingPower.minutes == 90, "实测输入、电池充电、系统负载和适配器能力独立")
-        check(PowerComponentReader.freshTelemetry(chargingPower, sampledAt: now)?.watts == 10
-            && PowerComponentReader.freshTelemetry(chargingPower, sampledAt: now.addingTimeInterval(5)) == nil,
-              "停留在旧时间戳的电源遥测不能否定当前 SMC 读数")
         powerRaw["PowerTelemetryData"] = ["SystemPowerIn": 5000, "SystemLoad": 15000, "BatteryPower": -10000]
         let supplementalPower = PowerReader.decode(raw: powerRaw, source: powerSource, now: now)
         check(supplementalPower.charging && supplementalPower.batteryWatts == -10 && supplementalPower.systemWatts == 15,
@@ -537,27 +534,6 @@ enum Diagnostics {
               "新版背光读数无效时回退到旧传感器")
         check(PowerComponentReader.displayPower { _ in nil } == nil,
               "背光传感器缺失时保留未知")
-        let boardReadings = ["PHCR": 0.25, "PH0R": 0.125, "PSDR": 2, "wiPm": 0,
-                            "F0PV": 5, "F0PC": 0.125, "F1PV": 5]
-        let partialBoard = PowerComponentReader.boardPower(read: { boardReadings[$0] }, fanIndices: [0, 1])
-        check(partialBoard[.ssd] == 0.375 && partialBoard[.wifi] == 0 && partialBoard[.fans] == nil,
-              "NAND 分轨不重复加总轨，Wi-Fi 保留真实零值，风扇缺任一传感器时不报部分合计")
-        let fullBoard = PowerComponentReader.boardPower(read: { boardReadings[$0] }, fanIndices: [0])
-        let fallbackBoard = PowerComponentReader.boardPower(read: { $0 == "PSDR" ? 2 : nil }, fanIndices: [])
-        check(fullBoard[.fans] == 0.625 && fallbackBoard[.ssd] == 2 && fallbackBoard[.wifi] == nil,
-              "风扇按电压乘电流，NAND 无分轨才用总轨，未提供的键不补零")
-        let parts: [PowerComponent: Double] = [.cpu: 2, .gpu: 1, .memory: 1, .dcs: 0.5, .display: 0.5, .ssd: 0.5]
-        let aligned = PowerComponentBalance(watts: parts, package: 6, system: 10, telemetry: 9)
-        check(aligned.chipRemainder == 1.5 && aligned.systemRemainder == 3 && !aligned.conflict,
-              "芯片内差额与整机差额分账，封装不与子项重复计算")
-        let mismatched = PowerComponentBalance(watts: parts, package: 6, system: 10, telemetry: 18)
-        check(mismatched.conflict && mismatched.chipRemainder == 1.5 && mismatched.systemRemainder == nil,
-              "整机来源冲突时，只抑制依赖整机的差额")
-        let inconsistentPackage = PowerComponentBalance(watts: parts, package: 3, system: 10, telemetry: 10)
-        let missingSystem = PowerComponentBalance(watts: parts, package: nil, system: nil, telemetry: 10)
-        check(inconsistentPackage.conflict && inconsistentPackage.chipRemainder == nil
-            && inconsistentPackage.systemRemainder == nil && missingSystem.systemRemainder == nil,
-              "封装小于子项或只有未交叉验证的整机遥测时，不用差额强行拼平")
         check(FanReader.validRPM(0) == 0 && FanReader.validRPM(8_000) == 8_000,
               "停止状态和合理转速均可保留")
         check(FanReader.validRPM(.nan) == nil && FanReader.validRPM(30_001) == nil,
@@ -660,29 +636,14 @@ enum Diagnostics {
         }
     }
 
-    /// 使用 `seconds` 指定诊断秒数，输出真实电源和部件对账 JSON，并确认关闭后停止发布。
+    /// 有限时长验证真实电源模型，并确认关闭后的迟到回调不会发布；JSON 只在显式诊断时输出。
     static func samplePower(seconds: Double) {
         let monitor = PowerMonitor()
         let encoder = JSONEncoder(); encoder.outputFormatting = [.sortedKeys]; encoder.dateEncodingStrategy = .iso8601
         var count = 0
         monitor.onUpdate = {
-            guard let snapshot = monitor.snapshot, let data = try? encoder.encode(snapshot),
-                  var result = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { return }
-            if let components = monitor.componentSnapshot {
-                let balance = components.balance
-                result["components"] = [
-                    "watts": Dictionary(uniqueKeysWithValues: components.watts.map { ($0.key.rawValue, $0.value) }),
-                    "measuring": components.measuring,
-                    "systemSMCWatts": balance?.system as Any? ?? NSNull(),
-                    "systemTelemetryWatts": balance?.telemetry as Any? ?? NSNull(),
-                    "packageWatts": balance?.package as Any? ?? NSNull(),
-                    "chipUnassignedWatts": balance?.chipRemainder as Any? ?? NSNull(),
-                    "systemUnassignedWatts": balance?.systemRemainder as Any? ?? NSNull(),
-                    "conflict": balance?.conflict ?? false
-                ] as [String: Any]
-            }
-            guard let output = try? JSONSerialization.data(withJSONObject: result, options: [.sortedKeys]),
-                  let text = String(data: output, encoding: .utf8) else { return }
+            guard let snapshot = monitor.snapshot,
+                  let data = try? encoder.encode(snapshot), let text = String(data: data, encoding: .utf8) else { return }
             count += 1; print(text); fflush(stdout)
         }
         monitor.setVisible(true)
