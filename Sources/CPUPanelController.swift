@@ -44,6 +44,8 @@ final class CPUPanelController: NSViewController, NSOutlineViewDataSource, NSOut
     var onAuthorize: (() -> Void)?
     /// 整机占用主数字，详情中保留百分号解释数值含义。
     private let totalLabel = NSTextField(labelWithString: "—")
+    /// 显示全量进程仍无法解释的整机占比，不占用前十名的位置。
+    private let unattributedLabel = NSTextField(labelWithString: "")
     /// 用户态、系统态和刷新周期摘要。
     private let summaryLabel = NSTextField(labelWithString: "正在采样…")
     /// 已验证的采集权限及覆盖数量。
@@ -93,7 +95,11 @@ final class CPUPanelController: NSViewController, NSOutlineViewDataSource, NSOut
         let title = titleLabel
         title.font = .systemFont(ofSize: 13, weight: .semibold)
         totalLabel.font = .monospacedDigitSystemFont(ofSize: 18, weight: .semibold)
-        let heading = NSStackView(views: [title, NSView(), totalLabel])
+        unattributedLabel.font = .monospacedDigitSystemFont(ofSize: 10, weight: .medium)
+        unattributedLabel.textColor = .systemOrange
+        unattributedLabel.isHidden = true
+        unattributedLabel.toolTip = "同一采样窗口的整机占用减去全部已归因进程，不是减去榜单前几名。包含未捕获的短进程、受保护进程及采样误差。"
+        let heading = NSStackView(views: [title, NSView(), unattributedLabel, totalLabel])
         heading.alignment = .centerY
         root.addArrangedSubview(heading); heading.widthAnchor.constraint(equalTo: root.widthAnchor).isActive = true
         summaryLabel.font = .systemFont(ofSize: 11); summaryLabel.textColor = .secondaryLabelColor
@@ -140,7 +146,7 @@ final class CPUPanelController: NSViewController, NSOutlineViewDataSource, NSOut
             emptyLabel.centerYAnchor.constraint(equalTo: container.centerYAnchor, constant: 10),
             emptyLabel.widthAnchor.constraint(equalTo: container.widthAnchor, constant: -28)
         ])
-        title.toolTip = "按整机核心数归一化。软件占用包含全部进程；展开后展示最活跃的十个进程。采样期间已退出的短进程可能未列出。"
+        title.toolTip = "按整机核心数归一化。已回收子进程能确认归属的占用计入所属软件；展开可查看占用最高的十个进程及补计说明。"
     }
 
     /// 仅在面板可见时更新；保留同软件的节点对象与展开状态。
@@ -149,6 +155,12 @@ final class CPUPanelController: NSViewController, NSOutlineViewDataSource, NSOut
         let topCount = RankingPreferences.count(for: .cpu)
         titleLabel.stringValue = "CPU · 前 \(topCount)"
         totalLabel.stringValue = monitor.usage.map { String(format: "%.0f%%", $0.total) } ?? "—"
+        if let unattributed = monitor.unattributedPercent, unattributed >= 1 {
+            unattributedLabel.stringValue = String(format: "未归因 %.1f%%", unattributed)
+            unattributedLabel.isHidden = false
+        } else {
+            unattributedLabel.isHidden = true
+        }
         summaryLabel.stringValue = monitor.usage.map {
             String(format: "用户 %.1f%% · 系统 %.1f%%", $0.user, $0.system)
         } ?? "正在采样…"
@@ -160,7 +172,8 @@ final class CPUPanelController: NSViewController, NSOutlineViewDataSource, NSOut
             ? .systemOrange : .secondaryLabelColor
         coverageLabel.toolTip = "\(monitor.rankingStatus)\n最近成功读取 \(monitor.readableProcesses) 个进程；列表按完整软件占用排序。"
         authorizeButton.isHidden = CPUPrivilege.isInstalled && !monitor.collectionStatus.requiresAuthorization
-        authorizeButton.title = CPUPrivilege.isInstalled ? "重新授权…" : "授权…"
+            && !monitor.needsAttributionUpgrade
+        authorizeButton.title = monitor.needsAttributionUpgrade ? "更新采集…" : (CPUPrivilege.isInstalled ? "重新授权…" : "授权…")
         guard lastRankingRevision != monitor.rankingRevision || lastTopCount != topCount else { return }
         lastRankingRevision = monitor.rankingRevision
         lastTopCount = topCount
@@ -238,9 +251,14 @@ final class CPUPanelController: NSViewController, NSOutlineViewDataSource, NSOut
         if let cell = cell as? ApplicationCell {
             let name = node.application?.name ?? node.process?.process.name ?? ""
             let path = node.application?.bundlePath ?? node.process?.process.path
-            cell.update(name: name, detail: node.application.map { $0.processCount > 1 ? "×\($0.processCount)" : "" }
-                ?? node.process.map { "PID \($0.process.pid)" } ?? "",
-                toolTip: name + (path.map { "\n\($0)" } ?? ""),
+            let reaped = node.application?.reapedPercent ?? node.process?.reapedPercent ?? 0
+            let hasReaped = reaped >= 0.05
+            let detail = node.application.map { $0.processCount > 1 ? "×\($0.processCount)" : "" }
+                ?? node.process.map { "PID \($0.process.pid)" } ?? ""
+            let marker = hasReaped ? (detail.isEmpty ? "含已退出子进程" : " · 含已退出子进程") : ""
+            let attribution = hasReaped ? String(format: "\n其中已退出子进程占整机 %.1f%%", reaped) : ""
+            cell.update(name: name, detail: detail + marker,
+                toolTip: name + (path.map { "\n\($0)" } ?? "") + attribution,
                 iconKey: node.application?.bundlePath.map { "app:\($0)" } ?? "process") { [self] in
                     guard let path = node.application?.bundlePath else { return ApplicationCell.processIcon }
                     if let icon = icons.object(forKey: path as NSString) { return icon }

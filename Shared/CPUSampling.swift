@@ -7,6 +7,8 @@ final class CPUProcessReader {
     private var metadata: [Int32: ProcessMetadata] = [:]
     /// 本机 absolute tick 的换算因子；rusage 与 task 回退均使用同一时间单位。
     private let secondsPerTick: Double
+    /// 在进程枚举结束时读取整机计数，用同一组快照比较整机和进程占用。
+    private let systemReader = CPUSystemReader()
 
     /// 不随每轮占用变化的进程元数据；映像 UUID 变化时重新查询名称和路径。
     private struct ProcessMetadata {
@@ -18,6 +20,8 @@ final class CPUProcessReader {
         let name: String
         /// 可执行路径；受保护进程可为空，不猜测应用归属。
         let path: String
+        /// 查询名称时一并读取的父 PID，避免每轮采样增加一次逐进程查询。
+        let parentPID: Int32?
     }
 
     /// 从内核读取时间基准，不硬编码 Intel 或 Apple Silicon 时钟频率。
@@ -64,23 +68,22 @@ final class CPUProcessReader {
                cached.executable == executable {
                 item = cached
             } else {
-                var buffer = [CChar](repeating: 0, count: 1024)
-                let name = proc_name(pid, &buffer, UInt32(buffer.count)) > 0 ? String(cString: buffer) : ""
-                var pathBuffer = [CChar](repeating: 0, count: 4096)
-                let path = proc_pidpath(pid, &pathBuffer, UInt32(pathBuffer.count)) > 0 ? String(cString: pathBuffer) : ""
-                item = ProcessMetadata(started: usage.ri_proc_start_abstime, executable: executable,
-                    name: name.isEmpty ? (pid == 0 ? "kernel_task" : "进程 \(pid)") : name, path: path)
+                item = readMetadata(pid: pid, started: usage.ri_proc_start_abstime, executable: executable)
             }
             nextMetadata[pid] = item
             let total = usage.ri_user_time.addingReportingOverflow(usage.ri_system_time)
+            let reaped = usage.ri_child_user_time.addingReportingOverflow(usage.ri_child_system_time)
             processes.append(CPUProcessCounter(pid: pid, started: item.started,
-                ticks: total.overflow ? UInt64.max : total.partialValue, name: item.name, path: item.path))
+                ticks: total.overflow ? UInt64.max : total.partialValue, name: item.name, path: item.path,
+                parentPID: item.parentPID, reapedTicks: reaped.overflow ? nil : reaped.partialValue))
             diskProcesses.append(DiskProcessCounter(pid: pid, started: item.started,
                 readBytes: usage.ri_diskio_bytesread, writtenBytes: usage.ri_diskio_byteswritten, name: item.name, path: item.path))
             memoryProcesses.append(MemoryProcessCounter(pid: pid, started: item.started,
                 footprintBytes: usage.ri_phys_footprint, name: item.name, path: item.path))
         }
         metadata = nextMetadata
+        let hostTicks = systemReader.readTicks()
+        let endTick = mach_absolute_time()
         let completed = ProcessInfo.processInfo.systemUptime
         return CPUProcessSnapshot(version: CPUServiceIdentity.protocolVersion,
             uptime: completed, cores: ProcessInfo.processInfo.activeProcessorCount,
@@ -88,7 +91,27 @@ final class CPUProcessReader {
             denied: denied, skipped: skipped, processes: processes,
             diskProcesses: diskProcesses, diskDenied: diskDenied, diskSkipped: diskSkipped,
             memoryProcesses: memoryProcesses, memoryDenied: memoryDenied, memorySkipped: memorySkipped,
-            collectionDuration: completed - began)
+            collectionDuration: completed - began, endTick: endTick, hostTicks: hostTicks)
+    }
+
+    /// 同一次 BSD 查询读取名称和父 PID，并读取可执行路径。pid 指定进程，
+    /// started 和 executable 分别是本轮 rusage 的启动时刻和映像标识，用于后续缓存核对。
+    private func readMetadata(pid: Int32, started: UInt64, executable: UUID) -> ProcessMetadata {
+        var info = proc_bsdinfo()
+        let size = Int32(MemoryLayout<proc_bsdinfo>.size)
+        let readable = proc_pidinfo(pid, PROC_PIDTBSDINFO, 1, &info, size) == size
+        var name = ""
+        if readable {
+            name = withUnsafeBytes(of: info.pbi_name) { String(decoding: $0.prefix { $0 != 0 }, as: UTF8.self) }
+            if name.isEmpty {
+                name = withUnsafeBytes(of: info.pbi_comm) { String(decoding: $0.prefix { $0 != 0 }, as: UTF8.self) }
+            }
+        }
+        var buffer = [CChar](repeating: 0, count: 4096)
+        let path = proc_pidpath(pid, &buffer, UInt32(buffer.count)) > 0 ? String(cString: buffer) : ""
+        return ProcessMetadata(started: started, executable: executable,
+            name: name.isEmpty ? (pid == 0 ? "kernel_task" : "进程 \(pid)") : name, path: path,
+            parentPID: readable ? Int32(exactly: info.pbi_ppid) : nil)
     }
 
     /// 仅为 rusage 失败的进程回退；两种接口均返回 Mach ticks，不能将累计值误当成纳秒。
@@ -137,6 +160,14 @@ final class CPUSystemReader {
 
     /// 读取系统计数并差分；无效或首次样本返回 nil，不能伪装为 0%。
     func sample() -> CPUSystemUsage? {
+        let old = previous
+        previous = readTicks()
+        guard let previous, let old else { return nil }
+        return Self.usage(from: old, to: previous)
+    }
+
+    /// 读取整机四种状态的原始计数，不修改差分基线，供独立的进程快照复用。
+    func readTicks() -> [UInt32]? {
         var info = host_cpu_load_info()
         var count = mach_msg_type_number_t(MemoryLayout<host_cpu_load_info>.size / MemoryLayout<integer_t>.size)
         let result = withUnsafeMutablePointer(to: &info) {
@@ -144,11 +175,14 @@ final class CPUSystemReader {
                 host_statistics(host, HOST_CPU_LOAD_INFO, $0, &count)
             }
         }
-        guard result == KERN_SUCCESS else { previous = nil; return nil }
-        let values = [info.cpu_ticks.0, info.cpu_ticks.1, info.cpu_ticks.2, info.cpu_ticks.3]
-        let old = previous; previous = values
-        guard let old else { return nil }
-        let delta = zip(values, old).map { Double($0 &- $1) }
+        guard result == KERN_SUCCESS else { return nil }
+        return [info.cpu_ticks.0, info.cpu_ticks.1, info.cpu_ticks.2, info.cpu_ticks.3]
+    }
+
+    /// 对相邻整机计数做支持回绕的差分。old 和 current 分别是窗口起点和终点的四种状态计数。
+    static func usage(from old: [UInt32], to current: [UInt32]) -> CPUSystemUsage? {
+        guard old.count == 4, current.count == 4 else { return nil }
+        let delta = zip(current, old).map { Double($0 &- $1) }
         let all = delta.reduce(0, +)
         guard all > 0 else { return nil }
         return CPUSystemUsage(total: (all - delta[2]) / all * 100,

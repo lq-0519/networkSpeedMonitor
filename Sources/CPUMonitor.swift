@@ -14,6 +14,8 @@ struct CPUApplicationUsage {
     var processCount: Int
     /// 当前软件占用最高的最多十个进程，供详情展开使用。
     var processes: [CPUProcessUsage]
+    /// 软件总占用中来自已退出子进程的百分点，包含所有进程，不受展开条数影响。
+    var reapedPercent: Double = 0
 }
 
 /// 低频原生 CPU 采样；整机趋势、实时排行与可选磁盘历史共用一次计时唤醒和进程请求。
@@ -42,6 +44,10 @@ final class CPUMonitor {
     private(set) var usage: CPUSystemUsage?
     /// 按完整软件占用排序的有界快照，界面根据独立 Top 偏好截取。
     private(set) var applications: [CPUApplicationUsage] = []
+    /// 同一窗口无法归到任何进程的整机占比；没有可比数据时为空。
+    private(set) var unattributedPercent: Double?
+    /// 已授权的旧采集服务仍可返回普通排行，但升级后才支持已退出子进程归因。
+    private(set) var needsAttributionUpgrade = false
     /// 本轮成功读取的进程数，用于展示实际覆盖情况。
     private(set) var readableProcesses = 0
     /// 管理员权限是否已在最新实际采样中验证。
@@ -182,6 +188,7 @@ final class CPUMonitor {
             : nil
         trace("configure visible=\(visible) suspended=\(suspended) helper=\(helper) epoch=\(epoch)")
         applications = []; readableProcesses = 0; deniedProcesses = 0; privileged = false
+        unattributedPercent = nil; needsAttributionUpgrade = false
         rankingSampleTime = nil; rankingRequestDuration = nil; rankingCollectionDuration = nil
         collectionStatus = enabled ? .sampling : .paused
         rankingStatus = collectionStatus.message; isRankingStale = false
@@ -304,11 +311,14 @@ final class CPUMonitor {
         guard request.visible else { return }
         let epoch = request.epoch
         let values = accumulator.consume(snapshot)
+        let unattributed = accumulator.unattributedPercent
         let groups = values.map { groupedApplications($0) }
         trace("receive time=\(snapshot.uptime) request=\(requestDuration ?? -1) collection=\(snapshot.collectionDuration ?? -1) cores=\(snapshot.cores) usages=\(values?.count ?? -1) epoch=\(epoch)")
         DispatchQueue.main.async { [weak self] in
             guard let self, self.rankingEpoch == epoch else { return }
             self.privileged = snapshot.privileged
+            self.needsAttributionUpgrade = snapshot.privileged && snapshot.endTick == nil
+            self.unattributedPercent = unattributed
             self.rankingSampleTime = snapshot.uptime
             self.rankingRequestDuration = requestDuration
             self.rankingCollectionDuration = snapshot.collectionDuration
@@ -331,7 +341,8 @@ final class CPUMonitor {
         }
     }
 
-    /// 完整汇总后再截取五十个应用和每项十个子进程，保持原有排行口径及设置即时切换能力。
+    /// 将 values 中的全部进程用量按软件归属汇总，已退出子进程计入回收它的进程所属软件。
+    /// 汇总后才截取前五十个软件及每项前十个进程，避免低占用进程从软件总占用中丢失。
     private func groupedApplications(_ values: [CPUProcessUsage]) -> [CPUApplicationUsage] {
         var grouped: [String: CPUApplicationUsage] = [:]
         for value in values {
@@ -340,6 +351,7 @@ final class CPUMonitor {
             var item = grouped[app.key] ?? CPUApplicationUsage(key: app.key, name: app.name,
                 bundlePath: app.bundle, percent: 0, processCount: 0, processes: [])
             item.percent += value.percent; item.processCount += 1
+            item.reapedPercent += value.reapedPercent
             item.processes.append(value); grouped[app.key] = item
         }
         let top = grouped.values.sorted {
@@ -361,6 +373,7 @@ final class CPUMonitor {
         DispatchQueue.main.async { [weak self] in
             guard let self, self.rankingEpoch == epoch else { return }
             self.collectionStatus = status
+            self.unattributedPercent = nil
             if status.preservesResult {
                 self.isRankingStale = !self.applications.isEmpty
             } else {
