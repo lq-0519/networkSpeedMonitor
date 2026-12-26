@@ -46,7 +46,7 @@ final class CPUMonitor {
     private(set) var applications: [CPUApplicationUsage] = []
     /// 同一窗口无法归到任何进程的整机占比；没有可比数据时为空。
     private(set) var unattributedPercent: Double?
-    /// 已授权的旧采集服务仍可返回普通排行，但升级后才支持已退出子进程归因。
+    /// 已授权的旧采集服务仍可返回普通排行，但升级后才支持已退出子进程和负责进程归属。
     private(set) var needsAttributionUpgrade = false
     /// 本轮成功读取的进程数，用于展示实际覆盖情况。
     private(set) var readableProcesses = 0
@@ -318,7 +318,8 @@ final class CPUMonitor {
         DispatchQueue.main.async { [weak self] in
             guard let self, self.rankingEpoch == epoch else { return }
             self.privileged = snapshot.privileged
-            self.needsAttributionUpgrade = snapshot.privileged && snapshot.endTick == nil
+            self.needsAttributionUpgrade = snapshot.privileged
+                && (snapshot.endTick == nil || snapshot.responsibleAttribution != true)
             self.unattributedPercent = unattributed
             self.rankingSampleTime = snapshot.uptime
             self.rankingRequestDuration = requestDuration

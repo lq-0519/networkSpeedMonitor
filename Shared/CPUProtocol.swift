@@ -80,6 +80,8 @@ struct CPUProcessSnapshot: Codable {
     var endTick: UInt64? = nil
     /// 同一轮快照完成时读取的整机 CPU 状态计数，用于估算全量进程排行未解释的占用。
     var hostTicks: [UInt32]? = nil
+    /// 采集服务是否支持内核负责进程归属；旧服务缺省，主程序据此提示更新采集服务。
+    var responsibleAttribution: Bool? = nil
 }
 
 /// 同一轮进程快照内的 PID 到可执行路径索引；归属查询据此找到负责进程的路径，不再额外查询系统。

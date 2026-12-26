@@ -111,7 +111,8 @@ final class CPUProcessReader {
             denied: denied, skipped: skipped, processes: processes,
             diskProcesses: diskProcesses, diskDenied: diskDenied, diskSkipped: diskSkipped,
             memoryProcesses: memoryProcesses, memoryDenied: memoryDenied, memorySkipped: memorySkipped,
-            collectionDuration: completed - began, endTick: endTick, hostTicks: hostTicks)
+            collectionDuration: completed - began, endTick: endTick, hostTicks: hostTicks,
+            responsibleAttribution: true)
     }
 
     /// 同一次 BSD 查询读取名称和父 PID，并读取可执行路径。pid 指定进程，
