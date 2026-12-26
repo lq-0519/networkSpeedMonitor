@@ -25,12 +25,14 @@ final class DiskWriteAccumulator {
 
         var counters = [Int32: DiskProcessCounter](minimumCapacity: processes.count)
         var totals: [String: DiskWriteTotal] = [:]
+        let index = ProcessPathIndex(snapshot: snapshot)
         for process in processes {
             counters[process.pid] = process
             // 启动时间和路径需要相符；进程换成另一个程序或计数回退时，从本轮重新建立基线。
             guard let old = baseline?.counters[process.pid], old.started == process.started,
                   old.path == process.path, process.writtenBytes > old.writtenBytes else { continue }
-            let app = resolver.resolve(path: process.path, pid: process.pid, fallback: process.name)
+            let app = resolver.resolve(path: process.path, pid: process.pid, responsiblePID: process.responsiblePID,
+                                       index: index, fallback: process.name)
             let key = process.path.isEmpty ? "process:\(process.identity)" : app.key
             let delta = process.writtenBytes - old.writtenBytes
             let sum = (totals[key]?.bytes ?? 0).addingReportingOverflow(delta)

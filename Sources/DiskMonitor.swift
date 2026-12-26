@@ -151,7 +151,8 @@ final class DiskMonitor {
             guard let self else { return }
             let groups: [DiskApplicationUsage]?
             if snapshot.privileged && snapshot.diskProcesses != nil {
-                groups = self.accumulator.consume(snapshot).map { self.groupedApplications($0) }
+                let index = ProcessPathIndex(snapshot: snapshot)
+                groups = self.accumulator.consume(snapshot).map { self.groupedApplications($0, index: index) }
             } else {
                 self.accumulator.reset(); self.resolver.clear()
                 groups = nil
@@ -187,11 +188,13 @@ final class DiskMonitor {
     }
 
     /// 后台完整聚合读写速度，主线程仍按用户设置对最终应用排行排序。
-    private func groupedApplications(_ values: [DiskProcessUsage]) -> [DiskApplicationUsage] {
+    /// values 是本轮有差分的进程读写；index 是同一轮快照的路径索引，用于按内核负责进程纠正归属。
+    private func groupedApplications(_ values: [DiskProcessUsage], index: ProcessPathIndex) -> [DiskApplicationUsage] {
         var grouped: [String: DiskApplicationUsage] = [:]
         for value in values {
             let process = value.process
-            let app = resolver.resolve(path: process.path, pid: process.pid, fallback: process.name)
+            let app = resolver.resolve(path: process.path, pid: process.pid, responsiblePID: process.responsiblePID,
+                                       index: index, fallback: process.name)
             var item = grouped[app.key] ?? DiskApplicationUsage(key: app.key, name: app.name,
                 bundlePath: app.bundle, read: 0, write: 0, processes: 0)
             item.read += value.read; item.write += value.write; item.processes += 1

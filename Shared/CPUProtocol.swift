@@ -36,6 +36,8 @@ struct CPUProcessCounter: Codable {
     let path: String
     /// 读取进程元数据时的父 PID；用于识别子进程退出后累计值转入的进程，旧服务或无法确认时为空。
     var parentPID: Int32? = nil
+    /// 内核认定的负责进程 PID；进程为自己负责时为空，旧服务或跨用户无权限时也为空。
+    var responsiblePID: Int32? = nil
     /// 内核已经累计到本进程的已回收子进程 CPU 时间，包含它们已回收的后代；单位为 Mach absolute ticks。
     var reapedTicks: UInt64? = nil
     /// PID 与创建时刻联合构成稳定采样身份。
@@ -80,6 +82,27 @@ struct CPUProcessSnapshot: Codable {
     var hostTicks: [UInt32]? = nil
 }
 
+/// 同一轮进程快照内的 PID 到可执行路径索引；归属查询据此找到负责进程的路径，不再额外查询系统。
+struct ProcessPathIndex {
+    /// PID 到可执行路径的映射，只包含本轮快照中确实读到路径的进程。
+    private var paths: [Int32: String] = [:]
+
+    /// 用一轮快照建立索引；snapshot 是采集端返回的完整快照，依次从 CPU、磁盘和内存列表补齐路径。
+    init(snapshot: CPUProcessSnapshot) {
+        paths.reserveCapacity(snapshot.processes.count)
+        for process in snapshot.processes where !process.path.isEmpty { paths[process.pid] = process.path }
+        for process in snapshot.diskProcesses ?? [] where paths[process.pid] == nil && !process.path.isEmpty {
+            paths[process.pid] = process.path
+        }
+        for process in snapshot.memoryProcesses ?? [] where paths[process.pid] == nil && !process.path.isEmpty {
+            paths[process.pid] = process.path
+        }
+    }
+
+    /// 返回指定 PID 在本轮快照里的可执行路径；pid 是负责进程标识，快照中没有或路径为空时返回 nil。
+    func path(for pid: Int32) -> String? { paths[pid] }
+}
+
 /// 内核归属到单个进程的当前物理内存占用；使用 footprint 避免把共享页和虚拟地址空间直接相加。
 struct MemoryProcessCounter: Codable {
     /// 本轮进程标识；与启动时刻联合用于区分 PID 重用。
@@ -92,6 +115,8 @@ struct MemoryProcessCounter: Codable {
     let name: String
     /// 用于复用主应用的最外层 App 归属规则。
     let path: String
+    /// 内核认定的负责进程 PID；进程为自己负责时为空，旧服务或跨用户无权限时也为空。
+    var responsiblePID: Int32? = nil
     /// 防止退出进程的 PID 被新进程重用后错误保留旧身份。
     var identity: String { "\(pid):\(started)" }
 }
@@ -110,6 +135,8 @@ struct DiskProcessCounter: Codable {
     let name: String
     /// 用于复用主应用的最外层 App 归属规则。
     let path: String
+    /// 内核认定的负责进程 PID；进程为自己负责时为空，旧服务或跨用户无权限时也为空。
+    var responsiblePID: Int32? = nil
     /// 防止退出进程的 PID 被新进程重用后串接累计读写。
     var identity: String { "\(pid):\(started)" }
 }

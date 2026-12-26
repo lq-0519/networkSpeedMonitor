@@ -146,7 +146,7 @@ final class CPUPanelController: NSViewController, NSOutlineViewDataSource, NSOut
             emptyLabel.centerYAnchor.constraint(equalTo: container.centerYAnchor, constant: 10),
             emptyLabel.widthAnchor.constraint(equalTo: container.widthAnchor, constant: -28)
         ])
-        title.toolTip = "按整机核心数归一化。已回收子进程能确认归属的占用计入所属软件；展开可查看占用最高的十个进程及补计说明。"
+        title.toolTip = "按整机核心数归一化。已回收子进程能确认归属的占用计入所属软件；被其他 App 发起的进程归到负责进程所属软件；展开可查看占用最高的十个进程及补计说明。"
     }
 
     /// 仅在面板可见时更新；保留同软件的节点对象与展开状态。

@@ -1,6 +1,21 @@
 import Foundation
 import Darwin
 
+/// 内核负责进程查询符号；该符号不在公开 SDK 头文件中，只在运行时解析一次，系统缺少时为空。
+private let responsiblePIDLookup: (@convention(c) (Int32) -> Int32)? = {
+    guard let symbol = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "responsibility_get_pid_responsible_for_pid") else {
+        return nil
+    }
+    return unsafeBitCast(symbol, to: (@convention(c) (Int32) -> Int32).self)
+}()
+
+/// 查询内核认定的负责进程 PID；pid 是待查询进程，符号缺失、跨用户无权限或进程不存在时返回 nil。
+private func readResponsiblePID(pid: Int32) -> Int32? {
+    guard let lookup = responsiblePIDLookup else { return nil }
+    let responsible = lookup(pid)
+    return responsible > 0 && responsible != pid ? responsible : nil
+}
+
 /// 读取系统已维护的计数器；无抓取线程、无历史日志、无外部命令。
 final class CPUProcessReader {
     /// 以 PID 缓存元数据，并同时验证启动时刻和可执行映像，避免 PID 重用或 exec 后错误归属。
@@ -22,6 +37,8 @@ final class CPUProcessReader {
         let path: String
         /// 查询名称时一并读取的父 PID，避免每轮采样增加一次逐进程查询。
         let parentPID: Int32?
+        /// 内核认定的负责进程 PID；进程为自己负责、无权限或旧系统不支持时为空。
+        let responsiblePID: Int32?
     }
 
     /// 从内核读取时间基准，不硬编码 Intel 或 Apple Silicon 时钟频率。
@@ -75,11 +92,14 @@ final class CPUProcessReader {
             let reaped = usage.ri_child_user_time.addingReportingOverflow(usage.ri_child_system_time)
             processes.append(CPUProcessCounter(pid: pid, started: item.started,
                 ticks: total.overflow ? UInt64.max : total.partialValue, name: item.name, path: item.path,
-                parentPID: item.parentPID, reapedTicks: reaped.overflow ? nil : reaped.partialValue))
+                parentPID: item.parentPID, responsiblePID: item.responsiblePID,
+                reapedTicks: reaped.overflow ? nil : reaped.partialValue))
             diskProcesses.append(DiskProcessCounter(pid: pid, started: item.started,
-                readBytes: usage.ri_diskio_bytesread, writtenBytes: usage.ri_diskio_byteswritten, name: item.name, path: item.path))
+                readBytes: usage.ri_diskio_bytesread, writtenBytes: usage.ri_diskio_byteswritten,
+                name: item.name, path: item.path, responsiblePID: item.responsiblePID))
             memoryProcesses.append(MemoryProcessCounter(pid: pid, started: item.started,
-                footprintBytes: usage.ri_phys_footprint, name: item.name, path: item.path))
+                footprintBytes: usage.ri_phys_footprint, name: item.name, path: item.path,
+                responsiblePID: item.responsiblePID))
         }
         metadata = nextMetadata
         let hostTicks = systemReader.readTicks()
@@ -111,7 +131,8 @@ final class CPUProcessReader {
         let path = proc_pidpath(pid, &buffer, UInt32(buffer.count)) > 0 ? String(cString: buffer) : ""
         return ProcessMetadata(started: started, executable: executable,
             name: name.isEmpty ? (pid == 0 ? "kernel_task" : "进程 \(pid)") : name, path: path,
-            parentPID: readable ? Int32(exactly: info.pbi_ppid) : nil)
+            parentPID: readable ? Int32(exactly: info.pbi_ppid) : nil,
+            responsiblePID: readResponsiblePID(pid: pid))
     }
 
     /// 仅为 rusage 失败的进程回退；两种接口均返回 Mach ticks，不能将累计值误当成纳秒。

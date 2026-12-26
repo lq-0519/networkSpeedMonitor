@@ -243,7 +243,7 @@ final class MemoryMonitor {
         }
         rankingQueue.async { [weak self] in
             guard let self else { return }
-            let groups = self.groupedApplications(processes)
+            let groups = self.groupedApplications(processes, index: ProcessPathIndex(snapshot: snapshot))
             DispatchQueue.main.async { [weak self] in
                 self?.publish(snapshot, applications: groups, epoch: epoch)
             }
@@ -273,10 +273,12 @@ final class MemoryMonitor {
     }
 
     /// 在独立串行队列中完整合并 footprint，再保留有界应用和子进程明细。
-    private func groupedApplications(_ processes: [MemoryProcessCounter]) -> [MemoryApplicationUsage] {
+    /// processes 是本轮内存计数；index 是同一轮快照的路径索引，用于按内核负责进程纠正归属。
+    private func groupedApplications(_ processes: [MemoryProcessCounter], index: ProcessPathIndex) -> [MemoryApplicationUsage] {
         var grouped: [String: MemoryApplicationUsage] = [:]
         for process in processes {
-            let app = resolver.resolve(path: process.path, pid: process.pid, fallback: process.name)
+            let app = resolver.resolve(path: process.path, pid: process.pid, responsiblePID: process.responsiblePID,
+                                       index: index, fallback: process.name)
             var item = grouped[app.key] ?? MemoryApplicationUsage(key: app.key, name: app.name,
                 bundlePath: app.bundle, footprintBytes: 0, processCount: 0, processes: [])
             let total = item.footprintBytes.addingReportingOverflow(process.footprintBytes)

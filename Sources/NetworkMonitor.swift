@@ -44,12 +44,24 @@ final class ApplicationResolver {
         let count = proc_pidpath(pid, &buffer, UInt32(buffer.count))
         guard count > 0 else { return ("process:\(pid)", fallback, nil) }
         let path = String(cString: buffer)
-        return resolve(path: path, pid: pid, fallback: fallback)
+        return resolvePath(path, fallback: fallback)
     }
 
-    /// CPU 管理员采集器已读取路径时直接复用归类规则，避免主程序重复查询系统进程。
-    func resolve(path: String, pid: Int32, fallback: String) -> (key: String, name: String, bundle: String?) {
+    /// 按快照归属进程：可执行文件属于 App A，但内核负责进程属于另一个 App B 时归到 B。
+    /// path 是进程可执行路径；pid 是进程标识；responsiblePID 是内核认定的负责进程（为自己负责时为空）；
+    /// index 是同一轮快照的路径索引，用于读取负责进程的可执行路径；fallback 是无法确认 App 时保留的名称。
+    func resolve(path: String, pid: Int32, responsiblePID: Int32?, index: ProcessPathIndex,
+                 fallback: String) -> (key: String, name: String, bundle: String?) {
         guard !path.isEmpty else { return ("process:\(pid)", fallback, nil) }
+        let own = resolvePath(path, fallback: fallback)
+        guard own.bundle != nil, let responsiblePID, responsiblePID != pid,
+              let responsiblePath = index.path(for: responsiblePID) else { return own }
+        let responsible = resolvePath(responsiblePath, fallback: fallback)
+        return responsible.bundle != nil && responsible.key != own.key ? responsible : own
+    }
+
+    /// 按可执行路径定位最外层 App bundle 并缓存结果；path 是可执行文件路径，fallback 是无法确认 App 时保留的名称。
+    private func resolvePath(_ path: String, fallback: String) -> (key: String, name: String, bundle: String?) {
         if let result = cache[path] { return result }
         var result: (key: String, name: String, bundle: String?) = ("executable:\(path)", fallback, nil)
         let components = (path as NSString).pathComponents

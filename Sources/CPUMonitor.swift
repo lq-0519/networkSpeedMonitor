@@ -312,7 +312,8 @@ final class CPUMonitor {
         let epoch = request.epoch
         let values = accumulator.consume(snapshot)
         let unattributed = accumulator.unattributedPercent
-        let groups = values.map { groupedApplications($0) }
+        let index = ProcessPathIndex(snapshot: snapshot)
+        let groups = values.map { groupedApplications($0, index: index) }
         trace("receive time=\(snapshot.uptime) request=\(requestDuration ?? -1) collection=\(snapshot.collectionDuration ?? -1) cores=\(snapshot.cores) usages=\(values?.count ?? -1) epoch=\(epoch)")
         DispatchQueue.main.async { [weak self] in
             guard let self, self.rankingEpoch == epoch else { return }
@@ -342,12 +343,14 @@ final class CPUMonitor {
     }
 
     /// 将 values 中的全部进程用量按软件归属汇总，已退出子进程计入回收它的进程所属软件。
+    /// index 是同一轮快照的路径索引，用于把借用了其他 App 可执行文件的进程归到内核负责进程所属软件。
     /// 汇总后才截取前五十个软件及每项前十个进程，避免低占用进程从软件总占用中丢失。
-    private func groupedApplications(_ values: [CPUProcessUsage]) -> [CPUApplicationUsage] {
+    private func groupedApplications(_ values: [CPUProcessUsage], index: ProcessPathIndex) -> [CPUApplicationUsage] {
         var grouped: [String: CPUApplicationUsage] = [:]
         for value in values {
             let process = value.process
-            let app = resolver.resolve(path: process.path, pid: process.pid, fallback: process.name)
+            let app = resolver.resolve(path: process.path, pid: process.pid, responsiblePID: process.responsiblePID,
+                                       index: index, fallback: process.name)
             var item = grouped[app.key] ?? CPUApplicationUsage(key: app.key, name: app.name,
                 bundlePath: app.bundle, percent: 0, processCount: 0, processes: [])
             item.percent += value.percent; item.processCount += 1
